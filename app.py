@@ -1,0 +1,397 @@
+"""
+App Streamlit - PEF Concesión Tramo Oriental (20 años)
+Ejecutar:  streamlit run app.py
+"""
+
+from dataclasses import asdict, replace
+from io import BytesIO
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+from modelo_tramo_oriental import (
+    PLAZO_CONCESION, Supuestos, correr, sensibilidad, tabla_doble, tarifa_objetivo, tornado,
+)
+
+st.set_page_config(page_title="PEF Tramo Oriental", page_icon="🛣️", layout="wide")
+
+BASE = Supuestos()
+M = 1e6
+
+
+# ---------------------------------------------------------------------------
+# Utilidades
+# ---------------------------------------------------------------------------
+
+def pct(x, dec=2):
+    return "n/d" if x is None else f"{x * 100:,.{dec}f} %".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def millones(x):
+    return f"$ {x / M:,.0f} M".replace(",", ".")
+
+
+def num(x, dec=2):
+    return f"{x:,.{dec}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def entrada_pct(etiqueta, valor, clave, paso=0.5, ayuda=None, minimo=-100.0, maximo=1000.0):
+    """number_input que muestra % y devuelve fracción."""
+    v = st.number_input(etiqueta, value=float(round(valor * 100, 4)), step=paso, key=clave,
+                        min_value=minimo, max_value=maximo, format="%.2f", help=ayuda)
+    return v / 100
+
+
+@st.cache_data(show_spinner=False)
+def _tornado(sup: dict, variacion: float, metrica: str):
+    return tornado(Supuestos(**sup), variacion, metrica)
+
+
+@st.cache_data(show_spinner=False)
+def _sens(sup: dict, parametro: str, valores: tuple, objetivo):
+    return sensibilidad(parametro, list(valores), Supuestos(**sup), con_tarifa_objetivo=objetivo)
+
+
+@st.cache_data(show_spinner=False)
+def _doble(sup: dict, pf, vf: tuple, pc, vc: tuple, metrica):
+    return tabla_doble(pf, list(vf), pc, list(vc), metrica, Supuestos(**sup))
+
+
+def reset():
+    for k in list(st.session_state.keys()):
+        del st.session_state[k]
+
+
+# ---------------------------------------------------------------------------
+# Barra lateral - supuestos
+# ---------------------------------------------------------------------------
+
+sb = st.sidebar
+sb.title("Supuestos")
+sb.caption(f"Concesión: {PLAZO_CONCESION} años (único plazo del PEF)")
+sb.button("Volver al caso base", on_click=reset, width="stretch")
+
+with sb.expander("Tránsito (UTEQUIS)", expanded=True):
+    sens_ute = entrada_pct("Sensibilidad UTEQUIS (100 % = base)", BASE.sens_utequis, "ute", 1.0, minimo=0.0)
+    delta7 = entrada_pct("Delta UTEQUIS 7 categorías", BASE.delta_utequis_7cat, "d7", 1.0)
+    crec = entrada_pct("Crecimiento anual del tránsito", BASE.crecimiento_transito, "crec", 0.25)
+    with st.popover("UTEQUIS base y rampa"):
+        u5 = st.number_input("UTEQUIS 5 cat (año 1)", value=float(BASE.utequis_5cat), step=100_000.0, key="u5")
+        u7 = st.number_input("UTEQUIS 7 cat (desde año 2)", value=BASE.utequis_7cat, step=100_000.0, key="u7")
+        u7n = st.number_input("UTEQUIS 7 cat peajes nuevos", value=float(BASE.utequis_7cat_nuevas),
+                              step=10_000.0, key="u7n")
+        rampa = [entrada_pct(f"Rampa año {a}", BASE.rampa_anios_2a5[a - 2], f"r{a}", 1.0, minimo=0.0)
+                 for a in range(2, 6)]
+        a0 = st.slider("Año de inicio peajes nuevos", 2, PLAZO_CONCESION, BASE.anio_inicio_peajes_nuevos, key="a0")
+        acum = st.checkbox("Peajes nuevos con crecimiento acumulado desde el año 1",
+                           value=BASE.peajes_nuevos_acumulan_crecimiento, key="acum",
+                           help="El Excel les aplica un solo año de crecimiento al arrancar.")
+        otros = entrada_pct("Otros ingresos (% de peajes)", BASE.otros_ingresos_pct, "otros", 0.1, minimo=0.0)
+
+with sb.expander("Tarifas", expanded=True):
+    t1 = st.number_input("Tarifa año 1 ($)", value=BASE.tarifa_anio1, step=50.0, min_value=0.0, key="t1")
+    despejar = st.toggle("Despejar tarifa base para un objetivo", key="desp")
+    if despejar:
+        tipo_obj = st.radio("Objetivo", ["Retorno VAN/VAE", "TIR"], horizontal=True, key="tobj")
+        objetivo = entrada_pct("Valor objetivo", 0.15, "obj", 0.5)
+        tb = BASE.tarifa_base
+    else:
+        tb = st.number_input("Tarifa base desde el año 2 ($)", value=BASE.tarifa_base, step=50.0,
+                             min_value=0.0, format="%.2f", key="tb")
+
+with sb.expander("CAPEX"):
+    s_obras = entrada_pct("Sensibilidad obras (puesta en valor + obligatorias)", BASE.sens_obras, "sobras", 1.0)
+    s_rep = entrada_pct("Sensibilidad repavimentación", BASE.sens_repavimentacion, "srep", 1.0)
+
+with sb.expander("OPEX"):
+    s_opex = entrada_pct("Sensibilidad OPEX (todos los rubros)", BASE.sens_opex, "sopex", 1.0)
+    s_cym = entrada_pct("Conservación y Mantenimiento", BASE.sens_cym, "scym", 1.0)
+    s_at = entrada_pct("Atención al Usuario", BASE.sens_atencion, "sat", 1.0)
+    s_adm = entrada_pct("Administración", BASE.sens_administracion, "sadm", 1.0)
+    s_exp = entrada_pct("Explotación", BASE.sens_explotacion, "sexp", 1.0)
+    cym1 = entrada_pct("CyM año 1 (% del anual)", BASE.cym_factor_anio1, "cym1", 5.0, minimo=0.0)
+
+with sb.expander("Impuestos"):
+    gan = entrada_pct("Ganancias", BASE.ganancias, "gan", 1.0, minimo=0.0)
+    iibb = entrada_pct("Ingresos Brutos", BASE.iibb, "iibb", 0.1, minimo=0.0)
+    iva = entrada_pct("IVA", BASE.iva, "iva", 0.5, minimo=0.0)
+    dyc = entrada_pct("Débitos y créditos", BASE.debitos_creditos, "dyc", 0.1, minimo=0.0)
+    sel = entrada_pct("Sellos", BASE.sellos, "sel", 0.1, minimo=0.0)
+    tas = entrada_pct("Tasas municipales", BASE.tasas_municipales, "tas", 0.1, minimo=0.0)
+    tope = entrada_pct("Tope deducción intereses (Ganancias)", BASE.tope_intereses_ganancias, "tope", 5.0, minimo=0.0)
+    var_am = st.selectbox("Amortización impositiva", [1, 2, 3], index=BASE.variante_amortizacion - 1,
+                          format_func={1: "Obras en 20 años y repav. en 5", 2: "Todo en 5 años",
+                                       3: "Instantánea"}.get, key="vam")
+
+with sb.expander("Crédito", expanded=True):
+    monto = st.number_input("Monto del crédito ($ M)", value=BASE.monto_credito / M, step=5_000.0,
+                            min_value=0.0, key="monto") * M
+    tna = entrada_pct("Tasa (TNA)", BASE.tasa_credito, "tna", 0.5, minimo=0.0)
+    cuotas = st.slider("Plazo del crédito (cuotas anuales)", 1, PLAZO_CONCESION - 1, BASE.cuotas_credito,
+                       key="cuotas", help="La 1ra cuota se paga en el año 2; máximo 19 para cancelar dentro de la concesión.")
+    sistema = st.radio("Sistema", ["frances", "aleman"], horizontal=True, key="sist",
+                       format_func={"frances": "Francés", "aleman": "Alemán"}.get)
+
+with sb.expander("Evaluación"):
+    td = entrada_pct("Tasa de descuento (VAN)", BASE.tasa_descuento, "td", 0.5, minimo=0.0)
+
+s = replace(
+    BASE,
+    sens_utequis=sens_ute, delta_utequis_7cat=delta7, crecimiento_transito=crec,
+    utequis_5cat=u5, utequis_7cat=u7, utequis_7cat_nuevas=u7n, rampa_anios_2a5=rampa,
+    anio_inicio_peajes_nuevos=a0, peajes_nuevos_acumulan_crecimiento=acum, otros_ingresos_pct=otros,
+    tarifa_anio1=t1, tarifa_base=tb,
+    sens_obras=s_obras, sens_repavimentacion=s_rep,
+    sens_opex=s_opex, sens_cym=s_cym, sens_atencion=s_at, sens_administracion=s_adm,
+    sens_explotacion=s_exp, cym_factor_anio1=cym1,
+    ganancias=gan, iibb=iibb, iva=iva, debitos_creditos=dyc, sellos=sel, tasas_municipales=tas,
+    tope_intereses_ganancias=tope, variante_amortizacion=var_am,
+    monto_credito=monto, tasa_credito=tna, cuotas_credito=cuotas, sistema_credito=sistema,
+    tasa_descuento=td,
+)
+
+error_obj = None
+if despejar:
+    try:
+        if tipo_obj == "TIR":
+            s = replace(s, tarifa_base=tarifa_objetivo(s, tir=objetivo))
+        else:
+            s = replace(s, tarifa_base=tarifa_objetivo(s, retorno=objetivo))
+    except ValueError as e:
+        error_obj = str(e)
+
+r = correr(s)
+rb = correr(BASE)
+
+# ---------------------------------------------------------------------------
+# Encabezado y métricas
+# ---------------------------------------------------------------------------
+
+st.title("PEF Concesión Tramo Oriental")
+st.caption("Flujo de fondos a 20 años (2026–2045), montos en pesos corrientes con IVA. "
+           "Réplica del Excel corregido; con los supuestos base da TIR 26,38 % y VAN/VAE 15 %.")
+if error_obj:
+    st.error(f"No se pudo despejar la tarifa: {error_obj}")
+
+
+def delta_pp(a, b):
+    if a is None or b is None:
+        return None
+    d = (a - b) * 100
+    return None if abs(d) < 1e-6 else f"{d:+.2f} pp".replace(".", ",")
+
+
+c = st.columns(3) + st.columns(3)
+c[0].metric("Tarifa base", f"$ {num(s.tarifa_base)}",
+            None if abs(s.tarifa_base - BASE.tarifa_base) < 0.005 else f"{num(s.tarifa_base - BASE.tarifa_base)} $")
+c[1].metric("TIR nominal", pct(r.tir), delta_pp(r.tir, rb.tir))
+c[2].metric("TIR modificada", pct(r.tir_modificada), delta_pp(r.tir_modificada, rb.tir_modificada))
+c[3].metric(f"VAN ({pct(s.tasa_descuento, 0)})", millones(r.van),
+            None if abs(r.van - rb.van) < M else millones(r.van - rb.van))
+c[4].metric("Retorno VAN/VAE", pct(r.retorno), delta_pp(r.retorno, rb.retorno))
+c[5].metric("Payback obras", f"Año {r.payback_obras}" if r.payback_obras else "No recupera",
+            None if r.payback_obras == rb.payback_obras or not r.payback_obras
+            else f"{r.payback_obras - rb.payback_obras:+d} años", delta_color="inverse")
+
+tab_flujo, tab_tabla, tab_sens, tab_sup = st.tabs(
+    ["📈 Flujo de fondos", "📋 Tabla anual", "🎯 Sensibilidades", "⚙️ Supuestos"])
+
+df = r.flujo.copy()
+anios_cal = [2025 + a for a in df.index]
+
+# ---------------------------------------------------------------------------
+# Gráficos
+# ---------------------------------------------------------------------------
+
+with tab_flujo:
+    g = pd.DataFrame({"Año": anios_cal, "Flujo neto": df["FLUJO NETO"] / M,
+                      "Acumulado": df["FLUJO NETO ACUMULADO"] / M})
+    barras = alt.Chart(g).mark_bar().encode(
+        x=alt.X("Año:O", title=None),
+        y=alt.Y("Flujo neto:Q", title="$ M"),
+        color=alt.condition("datum['Flujo neto'] >= 0", alt.value("#2E7D32"), alt.value("#C62828")),
+        tooltip=[alt.Tooltip("Año:O"), alt.Tooltip("Flujo neto:Q", format=",.0f")])
+    linea = alt.Chart(g).mark_line(point=True, color="#1565C0").encode(
+        x="Año:O", y="Acumulado:Q",
+        tooltip=[alt.Tooltip("Año:O"), alt.Tooltip("Acumulado:Q", format=",.0f")])
+    st.subheader("Flujo neto y acumulado ($ M)")
+    st.altair_chart(barras + linea, width="stretch")
+
+    col1, col2 = st.columns(2)
+    egresos = pd.DataFrame({
+        "Año": anios_cal,
+        "OPEX": df[["Conservación y Mantenimiento", "Atención al Usuario", "Administración", "Explotación"]].sum(axis=1),
+        "Impuestos": df[["IVA a pagar", "Ganancias", "Ingresos Brutos", "Tasas municipales", "Sellos",
+                         "Débitos y créditos"]].sum(axis=1),
+        "CAPEX": df["TOTAL CAPEX"],
+        "Deuda": df["Servicio de la deuda"],
+        "Garantías": df["Garantías"],
+    }).melt("Año", var_name="Concepto", value_name="Monto")
+    egresos["Monto"] /= M
+    col1.subheader("Egresos ($ M)")
+    col1.altair_chart(alt.Chart(egresos).mark_bar().encode(
+        x=alt.X("Año:O", title=None), y=alt.Y("sum(Monto):Q", title="$ M"), color="Concepto:N",
+        tooltip=["Año:O", "Concepto:N", alt.Tooltip("Monto:Q", format=",.0f")]), width="stretch")
+
+    ingresos = pd.DataFrame({"Año": anios_cal, "Peajes existentes": df["Peajes existentes"],
+                             "Peajes nuevos": df["Peajes nuevos"], "Otros ingresos": df["Otros ingresos"],
+                             "Crédito": df["Ingreso crédito"]}).melt("Año", var_name="Concepto", value_name="Monto")
+    ingresos["Monto"] /= M
+    col2.subheader("Ingresos ($ M)")
+    col2.altair_chart(alt.Chart(ingresos).mark_bar().encode(
+        x=alt.X("Año:O", title=None), y=alt.Y("sum(Monto):Q", title="$ M"), color="Concepto:N",
+        tooltip=["Año:O", "Concepto:N", alt.Tooltip("Monto:Q", format=",.0f")]), width="stretch")
+
+# ---------------------------------------------------------------------------
+# Tabla
+# ---------------------------------------------------------------------------
+
+with tab_tabla:
+    t = (df / M).T
+    t.columns = [str(a) for a in anios_cal]
+    t.insert(0, "TOTAL", t.sum(axis=1))
+    t.loc[["FLUJO NETO ACUMULADO", "Base imponible Ganancias"], "TOTAL"] = None
+    st.caption("Montos en $ millones")
+    st.dataframe(t.style.format("{:,.0f}", na_rep=""), width="stretch", height=760)
+
+    buf = BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        sup = pd.DataFrame([asdict(s)]).T.rename(columns={0: "Valor"})
+        sup.to_excel(w, sheet_name="Supuestos")
+        pd.DataFrame([r.metricas()]).T.rename(columns={0: "Valor"}).to_excel(w, sheet_name="Resultados")
+        t.to_excel(w, sheet_name="Flujo ($ M)")
+    st.download_button("Descargar escenario en Excel", buf.getvalue(), "escenario_tramo_oriental.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+# ---------------------------------------------------------------------------
+# Sensibilidades
+# ---------------------------------------------------------------------------
+
+PARAMS = {
+    "Sensibilidad UTEQUIS": ("sens_utequis", "mult"),
+    "Tarifa base": ("tarifa_base", "mult"),
+    "CAPEX obras": ("sens_obras", "add"),
+    "CAPEX repavimentación": ("sens_repavimentacion", "add"),
+    "OPEX (todos)": ("sens_opex", "add"),
+    "Ganancias": ("ganancias", "abs_pct"),
+    "Ingresos Brutos": ("iibb", "abs_pct"),
+    "Tasa del crédito": ("tasa_credito", "abs_pct"),
+    "Monto del crédito": ("monto_credito", "mult"),
+    "Cuotas del crédito": ("cuotas_credito", "int"),
+    "Crecimiento del tránsito": ("crecimiento_transito", "abs_pct"),
+}
+
+with tab_sens:
+    sup_dict = asdict(s)
+
+    st.subheader("Tornado")
+    a, b = st.columns([1, 1])
+    var = a.slider("Variación de cada variable (±%)", 1, 50, 10, key="torvar") / 100
+    met = b.selectbox("Métrica", ["TIR", "Retorno VAN/VAE", "VAN"], key="tormet")
+    tor = _tornado(sup_dict, var, met)
+    tl = tor.melt(id_vars=["Variable"], value_vars=[f"{met} -", f"{met} +"], var_name="Caso", value_name="Valor")
+    base_val = tor[f"{met} base"].iloc[0]
+    tl["Desvío"] = tl["Valor"] - base_val
+    etq_menos, etq_mas = f"-{int(var*100)} %", f"+{int(var*100)} %"
+    tl["Caso"] = tl["Caso"].map({f"{met} -": etq_menos, f"{met} +": etq_mas})
+    escala = 1 / M if met == "VAN" else 100
+    tl["Desvío"] *= escala
+    st.altair_chart(alt.Chart(tl).mark_bar().encode(
+        y=alt.Y("Variable:N", sort=list(tor["Variable"]), title=None, axis=alt.Axis(labelLimit=300)),
+        x=alt.X("Desvío:Q", title=f"Cambio vs. base ({'$ M' if met == 'VAN' else 'pp'})"),
+        color=alt.Color("Caso:N", title="Variable", scale=alt.Scale(domain=[etq_menos, etq_mas],
+                                                                   range=["#EF6C00", "#1565C0"])),
+        tooltip=["Variable", "Caso", alt.Tooltip("Desvío:Q", format=",.2f")]), width="stretch")
+    st.caption("La tasa del crédito se mueve ±5 puntos por cada ±10 % (no baja de 0).")
+
+    st.divider()
+    st.subheader("Sensibilidad de una variable")
+    a, b, c3 = st.columns([2, 1, 1])
+    nombre = a.selectbox("Variable", list(PARAMS), key="s1var")
+    campo, modo = PARAMS[nombre]
+    v0 = getattr(s, campo)
+    if modo == "int":
+        vals = tuple(sorted({1, 3, 6, 10, 15, 19, int(v0)}))
+    elif modo == "mult":
+        vals = tuple(v0 * f for f in (0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3))
+    elif modo == "add":
+        vals = tuple(round(v0 + d, 4) for d in (-0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3))
+    else:
+        vals = tuple(max(0.0, round(v0 + d, 4)) for d in (-0.1, -0.05, -0.025, 0, 0.025, 0.05, 0.1))
+        vals = tuple(sorted(set(vals)))
+    con_obj = b.checkbox("Incluir tarifa para objetivo", True, key="s1obj")
+    obj = entrada_pct("Retorno objetivo", 0.15, "s1objv", 0.5) if con_obj else None
+    with c3:
+        st.write("")
+    with st.spinner("Calculando..."):
+        ts = _sens(sup_dict, campo, vals, obj)
+    vista = ts.copy()
+    for col in ["TIR", "TIR modificada", "Retorno VAN/VAE"]:
+        vista[col] = vista[col].map(pct)
+    vista["VAN"] = vista["VAN"].map(millones)
+    vista["VAI/VAE"] = vista["VAI/VAE"].map(lambda x: num(x, 4))
+    if "Tarifa para retorno objetivo" in vista:
+        vista["Tarifa para retorno objetivo"] = vista["Tarifa para retorno objetivo"].map(lambda x: f"$ {num(x)}")
+    if modo in ("add", "abs_pct"):
+        vista[campo] = vista[campo].map(pct)
+    elif campo == "monto_credito":
+        vista[campo] = vista[campo].map(millones)
+    elif campo == "tarifa_base":
+        vista[campo] = vista[campo].map(lambda x: f"$ {num(x)}")
+    elif modo == "mult":
+        vista[campo] = vista[campo].map(lambda x: num(x, 3))
+    st.dataframe(vista.rename(columns={campo: nombre}), width="stretch", hide_index=True)
+
+    st.divider()
+    st.subheader("Tabla de doble entrada")
+    a, b, c3 = st.columns(3)
+    nf = a.selectbox("Filas", list(PARAMS), index=2, key="dfil")
+    nc = b.selectbox("Columnas", list(PARAMS), index=4, key="dcol")
+    md = c3.selectbox("Métrica", ["TIR", "Retorno VAN/VAE", "VAN"], key="dmet")
+
+    def rango(nombre_p):
+        cp, mo = PARAMS[nombre_p]
+        v = getattr(s, cp)
+        if mo == "int":
+            return tuple(sorted({3, 6, 10, 15, 19}))
+        if mo == "mult":
+            return tuple(v * f for f in (0.8, 0.9, 1.0, 1.1, 1.2))
+        if mo == "add":
+            return tuple(round(v + d, 4) for d in (-0.2, -0.1, 0, 0.1, 0.2))
+        return tuple(sorted({max(0.0, round(v + d, 4)) for d in (-0.05, -0.025, 0, 0.025, 0.05)}))
+
+    if nf == nc:
+        st.info("Elegí dos variables distintas.")
+    else:
+        with st.spinner("Calculando..."):
+            td2 = _doble(sup_dict, PARAMS[nf][0], rango(nf), PARAMS[nc][0], rango(nc), md)
+        fmt = (lambda x: millones(x)) if md == "VAN" else pct
+
+        def etiqueta(nombre_p, v):
+            cp, mo = PARAMS[nombre_p]
+            if mo in ("add", "abs_pct"):
+                return pct(v)
+            if cp == "monto_credito":
+                return millones(v)
+            if cp == "tarifa_base":
+                return f"$ {num(v)}"
+            if mo == "int":
+                return str(v)
+            return num(v, 3)
+
+        td2.index = [etiqueta(nf, v) for v in td2.index]
+        td2.columns = [etiqueta(nc, v) for v in td2.columns]
+        td2.index.name, td2.columns.name = nf, nc
+        st.dataframe(td2.map(fmt), width="stretch")
+
+# ---------------------------------------------------------------------------
+# Supuestos
+# ---------------------------------------------------------------------------
+
+with tab_sup:
+    filas = []
+    for k, v in asdict(s).items():
+        vb = asdict(BASE)[k]
+        filas.append({"Supuesto": k, "Escenario": str(v), "Base": str(vb), "Cambió": "●" if v != vb else ""})
+    st.dataframe(pd.DataFrame(filas), width="stretch", hide_index=True, height=700)
