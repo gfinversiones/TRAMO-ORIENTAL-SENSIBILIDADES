@@ -458,7 +458,12 @@ def tarifa_objetivo(s: Supuestos = None, retorno: float = None, tir: float = Non
 
     def f(t):
         r = correr(replace(s, tarifa_base=t), calcular_tir=tir is not None)
-        return (r.retorno - retorno) if retorno is not None else ((r.tir or -1) - tir)
+        if retorno is not None:
+            return r.retorno - retorno
+        valor = r.tir
+        if valor is None:   # sin cambio de signo: todo positivo = TIR "infinita", todo negativo = muy baja
+            valor = 100.0 if r.flujo["FLUJO NETO"].sum() > 0 else -1.0
+        return valor - tir
 
     flo, fhi = f(lo), f(hi)
     if flo * fhi > 0:

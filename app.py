@@ -38,7 +38,9 @@ def num(x, dec=2):
 
 def entrada_pct(etiqueta, valor, clave, paso=0.5, ayuda=None, minimo=-100.0, maximo=1000.0):
     """number_input que muestra % y devuelve fracción."""
-    v = st.number_input(etiqueta, value=float(round(valor * 100, 4)), step=paso, key=clave,
+    if clave not in st.session_state:
+        st.session_state[clave] = float(round(valor * 100, 4))
+    v = st.number_input(etiqueta, step=paso, key=clave,
                         min_value=minimo, max_value=maximo, format="%.2f", help=ayuda)
     return v / 100
 
@@ -91,14 +93,10 @@ with sb.expander("Tránsito (UTEQUIS)", expanded=True):
 
 with sb.expander("Tarifas", expanded=True):
     t1 = st.number_input("Tarifa año 1 ($)", value=BASE.tarifa_anio1, step=50.0, min_value=0.0, key="t1")
-    despejar = st.toggle("Despejar tarifa base para un objetivo", key="desp")
-    if despejar:
-        tipo_obj = st.radio("Objetivo", ["Retorno VAN/VAE", "TIR"], horizontal=True, key="tobj")
-        objetivo = entrada_pct("Valor objetivo", 0.15, "obj", 0.5)
-        tb = BASE.tarifa_base
-    else:
-        tb = st.number_input("Tarifa base desde el año 2 ($)", value=BASE.tarifa_base, step=50.0,
-                             min_value=0.0, format="%.2f", key="tb")
+    if "tb" not in st.session_state:
+        st.session_state["tb"] = BASE.tarifa_base
+    tb = st.number_input("Tarifa base desde el año 2 ($)", step=50.0, min_value=0.0, format="%.2f", key="tb",
+                         help="Se puede ajustar sola con el botón «Calcular tarifa» de la parte superior.")
 
 with sb.expander("CAPEX"):
     s_obras = entrada_pct("Sensibilidad obras (puesta en valor + obligatorias)", BASE.sens_obras, "sobras", 1.0)
@@ -151,15 +149,22 @@ s = replace(
     tasa_descuento=td,
 )
 
-error_obj = None
-if despejar:
+
+
+def optimizar_tarifa(sup: dict, tasa: float, objetivo: float):
+    """Callback del botón: busca la tarifa base que logra el ratio VAN/VAE objetivo,
+    calculado a la tasa de descuento elegida, y la carga en la barra lateral."""
+    sup = dict(sup, tasa_descuento=tasa)
+    st.session_state["td"] = tasa * 100          # la tasa elegida pasa a ser la del escenario
     try:
-        if tipo_obj == "TIR":
-            s = replace(s, tarifa_base=tarifa_objetivo(s, tir=objetivo))
-        else:
-            s = replace(s, tarifa_base=tarifa_objetivo(s, retorno=objetivo))
-    except ValueError as e:
-        error_obj = str(e)
+        t = tarifa_objetivo(Supuestos(**sup), retorno=objetivo)
+        st.session_state["tb"] = t
+        st.session_state["msg_opt"] = ("ok", f"Tarifa base ajustada a $ {num(t)}: VAN/VAE de {pct(objetivo)} "
+                                             f"descontando al {pct(tasa)}.")
+    except ValueError:
+        st.session_state["msg_opt"] = ("error", f"No existe una tarifa que dé un VAN/VAE de {pct(objetivo)} "
+                                                f"descontando al {pct(tasa)} con estos supuestos.")
+
 
 r = correr(s)
 rb = correr(BASE)
@@ -171,8 +176,23 @@ rb = correr(BASE)
 st.title("PEF Concesión Tramo Oriental")
 st.caption("Flujo de fondos a 20 años (2026–2045), montos en pesos corrientes con IVA. "
            "Réplica del Excel corregido; con los supuestos base da TIR 26,38 % y VAN/VAE 15 %.")
-if error_obj:
-    st.error(f"No se pudo despejar la tarifa: {error_obj}")
+
+with st.container(border=True):
+    st.markdown("**🎯 Buscar tarifa para un ratio VAN/VAE objetivo**")
+    o1, o2, o3 = st.columns([2, 2, 1.4], vertical_alignment="bottom")
+    tasa_opt = o1.number_input("Tasa de descuento del VAN (%)", value=float(s.tasa_descuento * 100), step=0.5,
+                               min_value=0.0, max_value=200.0, format="%.2f", key="tasa_opt") / 100
+    objetivo = o2.number_input("Ratio VAN/VAE objetivo (%)", value=15.0, step=0.5, min_value=-100.0,
+                               max_value=500.0, format="%.2f", key="obj") / 100
+    o3.button("Calcular tarifa", type="primary", width="stretch", on_click=optimizar_tarifa,
+              args=(asdict(s), tasa_opt, objetivo))
+    if "msg_opt" in st.session_state:
+        tipo_msg, texto = st.session_state["msg_opt"]
+        (st.success if tipo_msg == "ok" else st.error)(texto)
+    if abs(s.tasa_descuento - tasa_opt) > 1e-9 or abs(r.retorno - objetivo) > 0.00005:
+        st.caption(f"Hoy el VAN/VAE es {pct(r.retorno)} descontando al {pct(s.tasa_descuento)}. "
+                   f"Apretá «Calcular tarifa» para llevarlo a {pct(objetivo)} descontando al {pct(tasa_opt)}. "
+                   "Si después cambiás otros supuestos, volvé a apretarlo.")
 
 
 def delta_pp(a, b):
