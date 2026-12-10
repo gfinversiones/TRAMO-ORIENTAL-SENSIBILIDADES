@@ -144,7 +144,7 @@ with sb.expander("Crédito", expanded=True):
                             min_value=0.0, key="monto") * M
     tna = entrada_pct("Tasa TNA (%)", BASE.tasa_credito, "tna", 0.5, minimo=0.0)
     cuotas = st.slider("Plazo del crédito (cuotas anuales)", 1, PLAZO_CONCESION - 1, BASE.cuotas_credito,
-                       key="cuotas", help="La 1ra cuota se paga en el año 2; máximo 19 para cancelar dentro de la concesión.")
+                       key="cuotas", help="2026 es año de gracia: la 1ra cuota se paga en 2027; máximo 19 para cancelar en 2045.")
     sistema = st.radio("Sistema", ["frances", "aleman"], horizontal=True, key="sist",
                        format_func={"frances": "Francés", "aleman": "Alemán"}.get)
 
@@ -250,12 +250,14 @@ with col_prestamo.container(border=True):
     st.markdown(
         f"Monto: **{millones(s.monto_credito)}**  \n"
         f"Tasa (TNA): **{pct(s.tasa_credito)}**  \n"
+        f"Gracia: **2026** (no paga capital ni intereses)  \n"
         f"Plazo: **{s.cuotas_credito} cuotas anuales** ({anio_ini}–{anio_fin})  \n"
         f"Sistema: **{'Francés' if s.sistema_credito == 'frances' else 'Alemán'}**  \n"
         f"1ra cuota: **{millones(cuotas_l[0]) if cuotas_l else '-'}**  \n"
         f"Intereses totales: **{millones(sum(intereses_l))}**"
     )
-    st.caption("Se desembolsa en 2026. Se modifica en «Crédito» de la barra lateral.")
+    st.caption("Se desembolsa en 2026. Durante la gracia no se devengan intereses; las cuotas se calculan "
+               "sobre el monto original. Se modifica en «Crédito» de la barra lateral.")
 
 tab_flujo, tab_tabla, tab_sens, tab_sup = st.tabs(
     ["📈 Flujo de fondos", "📋 Tabla anual", "🎯 Sensibilidades", "⚙️ Supuestos"])
@@ -460,3 +462,15 @@ with tab_sup:
         vb = asdict(BASE)[k]
         filas.append({"Supuesto": k, "Escenario": str(v), "Base": str(vb), "Cambió": "●" if v != vb else ""})
     st.dataframe(pd.DataFrame(filas), width="stretch", hide_index=True, height=700)
+
+# ---------------------------------------------------------------------------
+# Pie de página
+# ---------------------------------------------------------------------------
+
+st.divider()
+st.markdown(
+    "<div style='text-align:center; color:#6b7280; font-size:0.9rem; padding:0.5rem 0 1.5rem;'>"
+    "Modelo y app armados y diseñados por <b>Mg. Germán Ariel Fuentes</b>"
+    "</div>",
+    unsafe_allow_html=True,
+)

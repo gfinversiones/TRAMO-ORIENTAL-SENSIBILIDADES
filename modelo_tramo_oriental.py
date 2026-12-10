@@ -130,8 +130,9 @@ class Supuestos:
     # ---- Crédito -----------------------------------------------------------
     monto_credito: float = 80_000_000_000.0  # CONTROL G24
     tasa_credito: float = 0.0            # CONTROL G26 (TNA)
-    cuotas_credito: int = 6              # CONTROL G28 - plazo del crédito en cuotas anuales
-                                         # (la 1ra se paga en el año 2; máximo 19 para terminar en el año 20)
+    cuotas_credito: int = 6              # CONTROL G28 - plazo del crédito en cuotas anuales.
+                                         # 2026 es año de gracia (no se paga nada): la 1ra cuota
+                                         # se paga en 2027; máximo 19 para terminar en 2045.
     sistema_credito: str = "frances"     # "frances" o "aleman"
     gastos_admin_credito: float = 0.001  # PRESTAMO C10 (se pagan en el año 2, como en el Excel)
 
@@ -331,16 +332,15 @@ def correr(s: Supuestos = None, calcular_tir: bool = True) -> Resultado:
 
     # ---------------- Crédito ----------------
     cuotas, intereses, _ = cuadro_credito(s)
-    _, intereses0, _ = cuadro_credito(s0)
     serv_deuda = [0.0] * N
     for k, c in enumerate(cuotas):          # cuota k+1 se paga en el año k+2
         serv_deuda[k + 1] += c
     serv_deuda[1] += s.monto_credito * s.gastos_admin_credito
-    # IVA sobre intereses (PRESTAMO col H): el Excel imputa la cuota k al año k; 2026 usa el crédito del proyecto
+    # Año 1 (2026) de gracia: no se paga capital ni intereses. La cuota k se paga en el año k+1,
+    # así que el IVA sobre los intereses de la cuota k se computa ese mismo año.
     iva_int = [0.0] * N
-    for k in range(min(len(intereses), N)):
-        q, ints = (s0, intereses0) if k == 0 else (s, intereses)
-        iva_int[k] = (ints[k] if k < len(ints) else 0.0) * q.iva / (1 + q.iva)
+    for k, inte in enumerate(intereses):
+        iva_int[k + 1] = inte * s.iva / (1 + s.iva)
 
     # ---------------- Garantías ----------------
     gar = [q.garantia_contrato * q.costo_garantia
@@ -379,9 +379,8 @@ def correr(s: Supuestos = None, calcular_tir: bool = True) -> Resultado:
     int_deduc = []
     for i, (b, q) in enumerate(zip(base_antes, P)):
         tope = b * q.tope_intereses_ganancias if b > 0 else 0.0
-        if i == 0:                           # 2026: cuota 1 del crédito del proyecto (igual que el Excel)
-            interes = intereses0[0] if intereses0 else 0.0
-            int_deduc.append(min(tope, interes))
+        if i == 0:                           # 2026: año de gracia, no se pagan intereses
+            int_deduc.append(0.0)
         elif i > s.cuotas_credito:           # ya no hay cuota
             int_deduc.append(0.0)
         else:

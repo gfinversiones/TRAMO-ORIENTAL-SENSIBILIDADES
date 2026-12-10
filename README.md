@@ -58,3 +58,7 @@ python modelo_tramo_oriental.py --sensibilidades --excel resultados.xlsx
 4. Deploy. Cada `git push` a `main` actualiza la app.
 
 Los datos del proyecto (montos de obras, OPEX, tránsito) están dentro de `modelo_tramo_oriental.py`. Si son confidenciales, usá un repositorio **privado** y, en la configuración de la app en Streamlit Cloud, limitá quién puede verla.
+
+---
+
+Modelo y app armados y diseñados por **Mg. Germán Ariel Fuentes**.
