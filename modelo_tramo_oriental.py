@@ -18,6 +18,8 @@ Qué se puede sensibilizar (todo está en la clase Supuestos):
   - Crédito: monto, tasa (TNA), plazo en cuotas anuales (1 a 19) y sistema (francés o alemán)
 
 El plazo de concesión es fijo: 20 años (único plazo del PEF).
+Todo cambio de supuestos impacta desde 2027 (año 2); 2026 queda siempre con los valores del proyecto
+(única excepción: el monto del crédito, que se desembolsa en 2026).
 
 Uso rápido desde la terminal:
   python modelo_tramo_oriental.py                       # caso base
@@ -261,22 +263,29 @@ class Resultado:
 
 
 def correr(s: Supuestos = None, calcular_tir: bool = True) -> Resultado:
+    """Corre el modelo.
+
+    Regla de 2026: el año 1 se calcula SIEMPRE con los supuestos del proyecto (Supuestos() = Excel).
+    Cualquier cambio en `s` impacta recién desde 2027 (año 2). La única excepción es el monto del
+    crédito, que se desembolsa en 2026: ese ingreso usa el monto del escenario.
+    """
     s = s or Supuestos()
+    s0 = Supuestos()                      # supuestos del proyecto, fijos para 2026
     N = PLAZO_CONCESION
     if not 1 <= s.cuotas_credito <= N - 1:
         raise ValueError(f"El crédito debe tener entre 1 y {N-1} cuotas para cancelarse dentro de los {N} años")
     anios = list(range(1, N + 1))
+    P = [s0] + [s] * (N - 1)              # supuestos vigentes en cada año
     g = s.crecimiento_transito
 
     # ---------------- Ingresos (con IVA) ----------------
-    ute5 = s.utequis_5cat * s.sens_utequis
     ute7 = s.utequis_7cat * s.sens_utequis * (1 + s.delta_utequis_7cat)
     ute7n = s.utequis_7cat_nuevas * s.sens_utequis * (1 + s.delta_utequis_7cat)
 
     existentes, nuevos = [], []
     for i, a in enumerate(anios):
         if a == 1:
-            existentes.append(ute5 * s.tarifa_anio1)
+            existentes.append(s0.utequis_5cat * s0.tarifa_anio1)
         elif a <= 5:
             existentes.append(ute7 * s.tarifa_base * s.rampa_anios_2a5[a - 2] * (1 + g) ** (a - 1))
         else:
@@ -297,72 +306,95 @@ def correr(s: Supuestos = None, calcular_tir: bool = True) -> Resultado:
     ing_total = [x + c for x, c in zip(ing_gravados, credito_in)]
 
     # ---------------- OPEX (con IVA) ----------------
-    def rubro(base, sens, factor1=1.0):
-        return [base * (factor1 if a == 1 else 1.0) * (1 + sens + s.sens_opex) for a in anios]
-    cym = rubro(s.opex_cym, s.sens_cym, s.cym_factor_anio1)
-    aten = rubro(s.opex_atencion, s.sens_atencion)
-    adm = rubro(s.opex_administracion, s.sens_administracion)
-    expl = rubro(s.opex_explotacion, s.sens_explotacion)
+    def rubro(campo, campo_sens):
+        out = []
+        for i, q in enumerate(P):
+            base = getattr(q, campo)
+            if i == 0:
+                out.append(base * (q.cym_factor_anio1 if campo == "opex_cym" else 1.0))
+            else:
+                out.append(base * (1 + getattr(q, campo_sens) + q.sens_opex))
+        return out
+    cym = rubro("opex_cym", "sens_cym")
+    aten = rubro("opex_atencion", "sens_atencion")
+    adm = rubro("opex_administracion", "sens_administracion")
+    expl = rubro("opex_explotacion", "sens_explotacion")
     opex4 = [a + b + c + d for a, b, c, d in zip(cym, aten, adm, expl)]
 
     # ---------------- CAPEX (con IVA) ----------------
-    pv = [x * (1 + s.sens_obras) for x in PUESTA_EN_VALOR]
-    obl = [x * (1 + s.sens_obras) for x in OBRAS_OBLIGATORIAS]
-    rep = [x * (1 + s.sens_repavimentacion) for x in REPAVIMENTACION]
+    def sens_desde_2027(serie, sens):
+        return [x if i == 0 else x * (1 + sens) for i, x in enumerate(serie)]
+    pv = sens_desde_2027(PUESTA_EN_VALOR, s.sens_obras)
+    obl = sens_desde_2027(OBRAS_OBLIGATORIAS, s.sens_obras)
+    rep = sens_desde_2027(REPAVIMENTACION, s.sens_repavimentacion)
     capex = [a + b + c for a, b, c in zip(pv, obl, rep)]
 
     # ---------------- Crédito ----------------
     cuotas, intereses, _ = cuadro_credito(s)
+    _, intereses0, _ = cuadro_credito(s0)
     serv_deuda = [0.0] * N
     for k, c in enumerate(cuotas):          # cuota k+1 se paga en el año k+2
         serv_deuda[k + 1] += c
     serv_deuda[1] += s.monto_credito * s.gastos_admin_credito
-    iva_int = [i * s.iva / (1 + s.iva) for i in intereses]   # PRESTAMO col H
+    # IVA sobre intereses (PRESTAMO col H): el Excel imputa la cuota k al año k; 2026 usa el crédito del proyecto
+    iva_int = [0.0] * N
+    for k in range(min(len(intereses), N)):
+        q, ints = (s0, intereses0) if k == 0 else (s, intereses)
+        iva_int[k] = (ints[k] if k < len(ints) else 0.0) * q.iva / (1 + q.iva)
 
     # ---------------- Garantías ----------------
-    gar = [s.garantia_contrato * s.costo_garantia
-           + (s.garantia_obras_1a5 if a <= 5 else s.garantia_obras_6a20) * s.costo_garantia
-           for a in anios]
+    gar = [q.garantia_contrato * q.costo_garantia
+           + (q.garantia_obras_1a5 if a <= 5 else q.garantia_obras_6a20) * q.costo_garantia
+           for a, q in zip(anios, P)]
 
     # ---------------- Impuestos ----------------
-    neto_iva = 1 + s.iva
-    iibb = [x / neto_iva * s.iibb for x in ing_gravados]
-    tasas = [x / neto_iva * s.tasas_municipales for x in ing_gravados]
-    dyc = [x * s.debitos_creditos for x in ing_total]
-    base_sellos = sum(capex) / neto_iva * s.sellos / s.anios_sellos
-    sellos = [base_sellos if a <= s.anios_sellos else 0.0 for a in anios]
+    iibb = [x / (1 + q.iva) * q.iibb for x, q in zip(ing_gravados, P)]
+    tasas = [x / (1 + q.iva) * q.tasas_municipales for x, q in zip(ing_gravados, P)]
+    # Débitos y créditos: 2026 con el ingreso y la alícuota del proyecto
+    dyc = [(ing_gravados[0] + s0.monto_credito) * s0.debitos_creditos] + \
+          [x * s.debitos_creditos for x in ing_total[1:]]
+    # Sellos sobre el CAPEX total del contrato, en cuotas iguales: 2026 con el contrato del proyecto
+    capex0 = [a + b + c for a, b, c in zip(PUESTA_EN_VALOR, OBRAS_OBLIGATORIAS, REPAVIMENTACION)]
+    sellos0 = sum(capex0) / (1 + s0.iva) * s0.sellos / s0.anios_sellos
+    sellos_s = sum(capex) / (1 + s.iva) * s.sellos / s.anios_sellos
+    sellos = [sellos0 if a == 1 else (sellos_s if a <= s.anios_sellos else 0.0) for a in anios]
 
     # Amortizaciones impositivas (sin IVA)
-    inv_sin_iva = [(a + b) * s.pct_inversion_gasto / (1 + s.iva_capex) for a, b in zip(pv, obl)]
-    rep_sin_iva = [x * s.pct_inversion_gasto / (1 + s.iva_capex) for x in rep]
-    if s.variante_amortizacion == 1:
-        amort = [a + b for a, b in zip(_amortizacion(inv_sin_iva, None, N), _amortizacion(rep_sin_iva, 5, N))]
-    elif s.variante_amortizacion == 2:
-        amort = [a + b for a, b in zip(_amortizacion(inv_sin_iva, 5, N), _amortizacion(rep_sin_iva, 5, N))]
-    else:
-        amort = [a + b for a, b in zip(inv_sin_iva, rep_sin_iva)]
+    def amortizaciones(q):
+        inv = [(a + b) * q.pct_inversion_gasto / (1 + q.iva_capex) for a, b in zip(pv, obl)]
+        rp = [x * q.pct_inversion_gasto / (1 + q.iva_capex) for x in rep]
+        if q.variante_amortizacion == 1:
+            return [a + b for a, b in zip(_amortizacion(inv, None, N), _amortizacion(rp, 5, N))]
+        if q.variante_amortizacion == 2:
+            return [a + b for a, b in zip(_amortizacion(inv, 5, N), _amortizacion(rp, 5, N))]
+        return [a + b for a, b in zip(inv, rp)]
+    amort = amortizaciones(s)
+    amort[0] = amortizaciones(s0)[0]
 
     # Ganancias (hoja IMPUESTOS, filas 46 a 66)
-    gan_ing = [x / neto_iva for x in ing_gravados]
-    gan_gastos = [o / (1 + s.iva_opex) + gg for o, gg in zip(opex4, gar)]
+    gan_ing = [x / (1 + q.iva) for x, q in zip(ing_gravados, P)]
+    gan_gastos = [o / (1 + q.iva_opex) + gg for o, gg, q in zip(opex4, gar, P)]
     imp_deduc = [a + b + c + d for a, b, c, d in zip(iibb, sellos, tasas, dyc)]
     base_antes = [i - gst - imp for i, gst, imp in zip(gan_ing, gan_gastos, imp_deduc)]
     int_deduc = []
-    for i, b in enumerate(base_antes):
-        tope = b * s.tope_intereses_ganancias if b > 0 else 0.0
-        k = 0 if i == 0 else i - 1          # año 1 y 2 usan la cuota 1 (igual que el Excel)
-        if i >= 1 and i > s.cuotas_credito:  # ya no hay cuota
+    for i, (b, q) in enumerate(zip(base_antes, P)):
+        tope = b * q.tope_intereses_ganancias if b > 0 else 0.0
+        if i == 0:                           # 2026: cuota 1 del crédito del proyecto (igual que el Excel)
+            interes = intereses0[0] if intereses0 else 0.0
+            int_deduc.append(min(tope, interes))
+        elif i > s.cuotas_credito:           # ya no hay cuota
             int_deduc.append(0.0)
         else:
+            k = i - 1
             interes = intereses[k] if k < len(intereses) else 0.0
             int_deduc.append(min(tope, interes))
     bi = [b - d - am for b, d, am in zip(base_antes, int_deduc, amort)]
     ganancias, acum_prev = [], 0.0
-    for x in bi:
+    for x, q in zip(bi, P):
         if x < 0 or x + acum_prev < 0:
             ganancias.append(0.0)
         else:
-            ganancias.append((x + acum_prev) * s.ganancias)
+            ganancias.append((x + acum_prev) * q.ganancias)
         acum_prev = 0.0 if x + acum_prev > 0 else x + acum_prev
 
     # IVA (hoja IMPUESTOS, filas 33 a 41)
@@ -370,11 +402,12 @@ def correr(s: Supuestos = None, calcular_tir: bool = True) -> Resultado:
         return m * t / (1 + t)
     iva_pago, acum_prev = [], 0.0
     for i in range(N):
-        credito = (c_iva(cym[i], s.iva_cym) + c_iva(aten[i], s.iva_atencion)
-                   + c_iva(adm[i], s.iva_administracion) + c_iva(expl[i], s.iva_explotacion)
-                   + c_iva(capex[i], s.iva_capex) + c_iva(int_deduc[i], s.iva)
-                   + (iva_int[i] if i < len(iva_int) else 0.0) + c_iva(gar[i], s.iva))
-        debito = c_iva(ing_gravados[i], s.iva)
+        q = P[i]
+        credito = (c_iva(cym[i], q.iva_cym) + c_iva(aten[i], q.iva_atencion)
+                   + c_iva(adm[i], q.iva_administracion) + c_iva(expl[i], q.iva_explotacion)
+                   + c_iva(capex[i], q.iva_capex) + c_iva(int_deduc[i], q.iva)
+                   + iva_int[i] + c_iva(gar[i], q.iva))
+        debito = c_iva(ing_gravados[i], q.iva)
         pos = debito - credito
         acum = pos + acum_prev if pos + acum_prev < 0 else pos
         if acum < 0:

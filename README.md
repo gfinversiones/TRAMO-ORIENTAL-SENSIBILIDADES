@@ -14,13 +14,13 @@ El modelo replica en Python la planilla *TRAMO ORIENTAL - 15-09-25 - CC 20 años
 ## Qué se puede sensibilizar
 
 - UTEQUIS (sensibilidad global, delta 7 categorías, crecimiento del tránsito, rampa años 2–5)
-- Tarifa año 1 y tarifa base desde el año 2 (o despejar la tarifa para un retorno VAN/VAE o una TIR objetivo)
+- Tarifa base desde el año 2, o buscarla con un botón para lograr un ratio VAN/VAE objetivo a la tasa de descuento que elijas
 - CAPEX: obras y repavimentación
 - OPEX: global y por rubro
 - Impuestos: Ganancias, IIBB, IVA, débitos y créditos, sellos, tasas, tope de intereses y variante de amortización
 - Crédito: monto, tasa (TNA), plazo en cuotas anuales (1 a 19) y sistema francés o alemán
 
-El plazo de concesión es fijo en 20 años.
+El plazo de concesión es fijo en 20 años. Todo cambio de supuestos impacta desde 2027; 2026 queda siempre con los valores del proyecto (salvo el monto del crédito, que se desembolsa en 2026).
 
 ## Archivos
 
